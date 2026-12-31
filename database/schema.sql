@@ -46,9 +46,11 @@ create table if not exists transactions (
   tax numeric(20,6) not null default 0,
   currency char(3) not null,
   fx_rate numeric(20,10) not null default 1,
+  sequence bigint,
   notes text,
   created_at timestamptz not null default now(),
   constraint transactions_type_chk check (transaction_type in ('buy','sell','dividend','fee','deposit','withdrawal')),
+  constraint transactions_sequence_chk check (sequence is null or (sequence >= 0 and sequence <= 9007199254740991)),
   constraint transactions_currency_chk check (currency in ('SEK','USD','EUR','GBP','BRL','CAD')),
   constraint transactions_numeric_chk check (quantity >= 0 and price >= 0 and gross_amount >= 0 and fees >= 0 and tax >= 0 and fx_rate > 0),
   constraint asset_required_for_asset_transactions check (
@@ -119,20 +121,35 @@ create table if not exists target_allocations (
 
 create index if not exists transactions_portfolio_date_idx on transactions(portfolio_id, transaction_date);
 create index if not exists transactions_asset_idx on transactions(asset_id);
+-- Ordem de execucao explicita: ver o comentario da coluna sequence e a vista v_holdings.
+create unique index if not exists transactions_execution_order_uidx on transactions(portfolio_id, asset_id, transaction_date, sequence);
+comment on column transactions.sequence is 'Ordem de execucao explicita dentro do dia para o mesmo ativo. Nula apenas quando o dia tem um unico negocio daquele ativo. O id nunca estabelece ordem.';
 create index if not exists price_snapshots_portfolio_date_idx on price_snapshots(portfolio_id, price_date);
 create index if not exists dividend_records_portfolio_payment_idx on dividend_records(portfolio_id, payment_date);
 create index if not exists dividend_records_asset_idx on dividend_records(asset_id);
 
 -- Deterministic weighted-average holdings derived in transaction order.
--- transaction id is the stable tie-breaker for trades on the same date.
-create or replace view v_holdings as
+-- Order comes from the explicit execution sequence, never from the id: an id
+-- identifies a receipt, not when it was executed (docs/financial-contract-fixes.md).
+-- Same-day trades of one position need a unique sequence; when the day is
+-- ambiguous the row is published with null quantity/cost and AMBIGUOUS_ORDER
+-- instead of a plausible but wrong number. Sale removes units at the previous
+-- weighted average cost; a full sale resets the cost.
+create view v_holdings as
 with recursive ordered as (
-  select t.*, row_number() over (
-    partition by portfolio_id, asset_id
-    order by transaction_date, created_at, id
-  ) as rn
+  select t.*,
+    row_number() over (
+      partition by portfolio_id, asset_id
+      order by transaction_date, sequence nulls last, created_at, id
+    ) as rn,
+    count(*) over (partition by portfolio_id, asset_id, transaction_date) as same_day_rows,
+    count(sequence) over (partition by portfolio_id, asset_id, transaction_date) as same_day_sequenced
   from transactions t
   where transaction_type in ('buy', 'sell')
+), ambiguous as (
+  select distinct portfolio_id, asset_id
+  from ordered
+  where same_day_rows > 1 and same_day_sequenced < same_day_rows
 ), running as (
   select
     o.portfolio_id, o.asset_id, o.rn, o.transaction_type,
@@ -167,11 +184,24 @@ with recursive ordered as (
   from running
 )
 select
-  portfolio_id, asset_id, quantity, cost_basis_base,
-  cost_basis_base / nullif(quantity, 0) as average_cost_base,
-  case when quantity < 0 then 'ERROR_OVERSELL' else 'OK' end as data_quality_status
-from latest
-where latest_rn = 1;
+  l.portfolio_id,
+  l.asset_id,
+  -- Sem ordem explícita no dia, nenhum número é publicado: quantidade e custo ficam nulos.
+  case when a.portfolio_id is null then l.quantity end as quantity,
+  case when a.portfolio_id is null then l.cost_basis_base end as cost_basis_base,
+  case when a.portfolio_id is null
+    then l.cost_basis_base / nullif(l.quantity, 0)
+  end as average_cost_base,
+  case
+    when l.quantity < 0 then 'ERROR_OVERSELL'
+    when a.portfolio_id is not null then 'AMBIGUOUS_ORDER'
+    else 'OK'
+  end as data_quality_status
+from latest l
+left join ambiguous a
+  on a.portfolio_id = l.portfolio_id
+ and a.asset_id = l.asset_id
+where l.latest_rn = 1;
 
 -- Dividend summary in portfolio base currency.
 create or replace view v_dividend_summary as
